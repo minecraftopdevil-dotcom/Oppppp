@@ -1,0 +1,849 @@
+import { useState, useEffect, useCallback } from "react";
+
+/* ═══════════════════════════════════════════════════════
+   STORAGE  —  every key is prefixed with the user's ID
+   so two centres NEVER share data
+═══════════════════════════════════════════════════════ */
+const USERS_KEY = "__cc_users__";
+
+const getUsers = () => {
+  try { return JSON.parse(localStorage.getItem(USERS_KEY) || "{}"); }
+  catch { return {}; }
+};
+const saveUsers = (u) => localStorage.setItem(USERS_KEY, JSON.stringify(u));
+
+const userKey  = (uid, k) => `__cc_${uid}__${k}`;
+const loadData = (uid, k, fb) => {
+  try {
+    const v = localStorage.getItem(userKey(uid, k));
+    return v !== null ? JSON.parse(v) : fb;
+  } catch { return fb; }
+};
+const saveData = (uid, k, v) => {
+  try { localStorage.setItem(userKey(uid, k), JSON.stringify(v)); } catch {}
+};
+
+/* ═══════════════════════════════════════════════════════
+   DATE HELPERS
+═══════════════════════════════════════════════════════ */
+const todayStr = () => new Date().toISOString().split("T")[0];
+
+/** Returns true if deadline string is in the PAST (strict past, not today) */
+const isExpired = (dl) => {
+  if (!dl) return false;
+  const now  = new Date(); now.setHours(0,0,0,0);
+  const dead = new Date(dl); dead.setHours(0,0,0,0);
+  return dead < now;
+};
+
+/** Compute real-time effective status for a student */
+const effectiveStatus = (s) => {
+  // If either deadline has passed → force unpaid
+  if (isExpired(s.deadline1) || isExpired(s.deadline2)) return "unpaid";
+  // Otherwise use the stored status (which is set by paymentDate / manual toggle)
+  return s.status || "unpaid";
+};
+
+/* ═══════════════════════════════════════════════════════
+   COLOUR PALETTE
+═══════════════════════════════════════════════════════ */
+const P = {
+  bg      : "#07090f",
+  surface : "#0e1117",
+  card    : "#13181f",
+  border  : "#1e2530",
+  accent  : "#4f8ef7",
+  green   : "#2dd4a0",
+  red     : "#f25c7a",
+  yellow  : "#f7b955",
+  purple  : "#a78bfa",
+  text    : "#e2e8f4",
+  muted   : "#5a6478",
+  white   : "#ffffff",
+};
+
+/* ═══════════════════════════════════════════════════════
+   SHARED UI PRIMITIVES
+═══════════════════════════════════════════════════════ */
+const css = {
+  input: {
+    width:"100%", padding:"11px 14px", background:P.bg,
+    border:`1px solid ${P.border}`, borderRadius:10,
+    color:P.text, fontSize:14, outline:"none", boxSizing:"border-box",
+    fontFamily:"inherit",
+  },
+  pill: (color) => ({
+    display:"inline-flex", alignItems:"center", gap:4,
+    background:`${color}18`, color, border:`1px solid ${color}40`,
+    borderRadius:20, padding:"3px 11px", fontSize:12, fontWeight:600,
+  }),
+  btn: (bg, fg="#fff", outline=false) => ({
+    padding:"10px 20px", background: outline ? "transparent" : bg,
+    border: outline ? `1px solid ${bg}` : "none",
+    borderRadius:10, color: outline ? bg : fg,
+    fontWeight:700, cursor:"pointer", fontSize:14,
+    fontFamily:"inherit", transition:"opacity .15s, transform .1s",
+    lineHeight:1,
+  }),
+  card: {
+    background:P.card, border:`1px solid ${P.border}`, borderRadius:18,
+  },
+};
+
+function Btn({onClick,children,color=P.accent,fg="#fff",outline=false,style={},disabled=false}){
+  return(
+    <button
+      onClick={onClick} disabled={disabled}
+      style={{...css.btn(color,fg,outline), opacity:disabled?.5:1, ...style}}
+      onMouseEnter={e=>!disabled&&(e.currentTarget.style.opacity=".82")}
+      onMouseLeave={e=>e.currentTarget.style.opacity="1"}
+    >{children}</button>
+  );
+}
+
+function Input({label,value,onChange,type="text",placeholder="",required=false}){
+  return(
+    <div>
+      {label&&<label style={{color:P.muted,fontSize:12,marginBottom:5,display:"block",fontWeight:600,letterSpacing:".5px",textTransform:"uppercase"}}>
+        {label}{required&&<span style={{color:P.red}}> *</span>}
+      </label>}
+      <input
+        type={type} value={value}
+        onChange={e=>onChange(e.target.value)}
+        placeholder={placeholder}
+        style={css.input}
+      />
+    </div>
+  );
+}
+
+function Select({label,value,onChange,options,placeholder="Select…"}){
+  return(
+    <div>
+      {label&&<label style={{color:P.muted,fontSize:12,marginBottom:5,display:"block",fontWeight:600,letterSpacing:".5px",textTransform:"uppercase"}}>{label}</label>}
+      <select value={value} onChange={e=>onChange(e.target.value)}
+        style={{...css.input, cursor:"pointer"}}>
+        <option value="">{placeholder}</option>
+        {options.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    </div>
+  );
+}
+
+function Modal({title,onClose,children,width=480}){
+  useEffect(()=>{
+    const esc = e => e.key==="Escape"&&onClose();
+    window.addEventListener("keydown",esc);
+    return()=>window.removeEventListener("keydown",esc);
+  },[onClose]);
+  return(
+    <div onClick={e=>e.target===e.currentTarget&&onClose()}
+      style={{
+        position:"fixed",inset:0,background:"rgba(0,0,0,.72)",zIndex:900,
+        display:"flex",alignItems:"center",justifyContent:"center",padding:16,
+        backdropFilter:"blur(4px)",
+      }}>
+      <div style={{
+        ...css.card, width:"100%", maxWidth:width,
+        maxHeight:"92vh", overflowY:"auto",
+        padding:"28px 28px 32px", boxShadow:"0 32px 80px rgba(0,0,0,.7)",
+      }}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:24}}>
+          <h3 style={{margin:0,color:P.text,fontSize:20,fontWeight:800}}>{title}</h3>
+          <button onClick={onClose}
+            style={{background:"none",border:"none",color:P.muted,cursor:"pointer",fontSize:26,lineHeight:1,padding:0}}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════
+   AUTH SCREEN
+═══════════════════════════════════════════════════════ */
+function AuthScreen({onLogin}){
+  const [tab, setTab]   = useState("login");
+  const [name, setName] = useState("");
+  const [pwd,  setPwd]  = useState("");
+  const [conf, setConf] = useState("");
+  const [err,  setErr]  = useState("");
+
+  const clearErr = () => setErr("");
+
+  const doLogin = () => {
+    if(!name.trim()||!pwd){setErr("Please fill all fields.");return;}
+    const users = getUsers();
+    const uid   = name.trim().toLowerCase().replace(/\s+/g,"_");
+    if(!users[uid]){setErr("Centre not registered. Please sign up first.");return;}
+    if(users[uid].pwd !== pwd){setErr("Incorrect password.");return;}
+    onLogin(uid, users[uid].display);
+  };
+
+  const doRegister = () => {
+    if(!name.trim()||!pwd||!conf){setErr("Please fill all fields.");return;}
+    if(pwd.length<4){setErr("Password must be at least 4 characters.");return;}
+    if(pwd!==conf){setErr("Passwords do not match.");return;}
+    const users = getUsers();
+    const uid   = name.trim().toLowerCase().replace(/\s+/g,"_");
+    if(users[uid]){setErr("This centre name is already taken.");return;}
+    users[uid] = {pwd, display:name.trim()};
+    saveUsers(users);
+    onLogin(uid, name.trim());
+  };
+
+  return(
+    <div style={{
+      minHeight:"100vh", background:P.bg,
+      display:"flex",alignItems:"center",justifyContent:"center",
+      fontFamily:"'Segoe UI',system-ui,sans-serif", padding:16,
+    }}>
+      {/* BG decoration */}
+      <div style={{position:"fixed",inset:0,overflow:"hidden",zIndex:0,pointerEvents:"none"}}>
+        {[...Array(4)].map((_,i)=>(
+          <div key={i} style={{
+            position:"absolute",
+            width:300+i*80, height:300+i*80,
+            borderRadius:"50%",
+            background:`radial-gradient(circle, ${[P.accent,P.purple,P.green,P.yellow][i]}18 0%, transparent 70%)`,
+            top:`${[10,60,20,70][i]}%`, left:`${[70,10,40,80][i]}%`,
+            transform:"translate(-50%,-50%)",
+          }}/>
+        ))}
+      </div>
+
+      <div style={{
+        ...css.card, position:"relative",zIndex:1,
+        width:"100%", maxWidth:420, padding:"44px 36px 40px",
+        boxShadow:"0 40px 100px rgba(0,0,0,.6)",
+      }}>
+        {/* Logo */}
+        <div style={{textAlign:"center",marginBottom:32}}>
+          <div style={{
+            width:64,height:64,borderRadius:18,
+            background:`linear-gradient(135deg,${P.accent},${P.purple})`,
+            display:"flex",alignItems:"center",justifyContent:"center",
+            fontSize:30,margin:"0 auto 16px",
+            boxShadow:`0 8px 24px ${P.accent}44`,
+          }}>🎓</div>
+          <h1 style={{margin:0,color:P.white,fontSize:26,fontWeight:900,letterSpacing:"-1px"}}>CoachPro</h1>
+          <p style={{color:P.muted,margin:"6px 0 0",fontSize:14}}>Coaching Centre Management System</p>
+        </div>
+
+        {/* Tab toggle */}
+        <div style={{
+          display:"flex",background:P.bg,borderRadius:12,padding:4,
+          marginBottom:28, border:`1px solid ${P.border}`,
+        }}>
+          {["login","register"].map(t=>(
+            <button key={t} onClick={()=>{setTab(t);clearErr();}}
+              style={{
+                flex:1, padding:"10px 0", border:"none", borderRadius:10,
+                cursor:"pointer", fontWeight:700, fontSize:14, fontFamily:"inherit",
+                transition:"all .2s",
+                background:tab===t?`linear-gradient(135deg,${P.accent},${P.purple})`:"transparent",
+                color:tab===t?P.white:P.muted,
+                boxShadow:tab===t?`0 4px 12px ${P.accent}44`:"none",
+              }}>
+              {t==="login"?"Sign In":"Register"}
+            </button>
+          ))}
+        </div>
+
+        <div style={{display:"flex",flexDirection:"column",gap:16}}>
+          <Input label="Coaching Centre Name" value={name} onChange={v=>{setName(v);clearErr();}}
+            placeholder="e.g. Sunrise Academy" required />
+          <Input label="Password" type="password" value={pwd} onChange={v=>{setPwd(v);clearErr();}}
+            placeholder="Min. 4 characters" required />
+          {tab==="register"&&
+            <Input label="Confirm Password" type="password" value={conf} onChange={v=>{setConf(v);clearErr();}}
+              placeholder="Repeat password" required />}
+
+          {err&&(
+            <div style={{background:`${P.red}18`,border:`1px solid ${P.red}40`,borderRadius:10,padding:"10px 14px",color:P.red,fontSize:13}}>
+              ⚠ {err}
+            </div>
+          )}
+
+          <Btn onClick={tab==="login"?doLogin:doRegister}
+            color={`linear-gradient(135deg,${P.accent},${P.purple})`}
+            style={{padding:"14px",fontSize:16,marginTop:4,boxShadow:`0 8px 24px ${P.accent}44`}}>
+            {tab==="login"?"Sign In →":"Create Account →"}
+          </Btn>
+        </div>
+
+        <p style={{textAlign:"center",color:P.muted,fontSize:12,marginTop:24,marginBottom:0}}>
+          Each centre's data is fully private and isolated.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════
+   MAIN APPLICATION
+═══════════════════════════════════════════════════════ */
+const EMPTY_STUDENT = {
+  name:"", phone:"", batchId:"", feeAmount:"",
+  paymentDate:"", deadline1:"", deadline2:"",
+  status:"unpaid",
+};
+const EMPTY_BATCH = { name:"", subject:"", time:"" };
+
+export default function App(){
+  /* ── Auth ── */
+  const [user, setUser] = useState(null); // { uid, display }
+
+  /* ── App data (isolated per uid) ── */
+  const [batches,  setBatches]  = useState([]);
+  const [students, setStudents] = useState([]);
+
+  /* ── UI state ── */
+  const [page,          setPage]          = useState("dashboard");
+  const [activeBatchId, setActiveBatchId] = useState(null); // null = all
+  const [feeFilter,     setFeeFilter]     = useState(null); // null | "paid" | "unpaid"
+  const [showBatchModal,   setShowBatchModal]   = useState(false);
+  const [showStudentModal, setShowStudentModal] = useState(false);
+  const [editingStudentId, setEditingStudentId] = useState(null);
+  const [batchForm,  setBatchForm]  = useState(EMPTY_BATCH);
+  const [studentForm,setStudentForm]= useState(EMPTY_STUDENT);
+  const [search, setSearch] = useState("");
+
+  /* ── Load / Save per user ── */
+  useEffect(()=>{
+    if(!user) return;
+    setBatches( loadData(user.uid,"batches",[]));
+    setStudents(loadData(user.uid,"students",[]));
+    setPage("dashboard"); setActiveBatchId(null); setFeeFilter(null);
+  },[user]);
+
+  useEffect(()=>{ if(user) saveData(user.uid,"batches", batches); },[batches,user]);
+  useEffect(()=>{ if(user) saveData(user.uid,"students",students);},[students,user]);
+
+  /* ── Login / Logout ── */
+  const handleLogin  = (uid, display) => setUser({uid,display});
+  const handleLogout = () => {
+    setUser(null); setBatches([]); setStudents([]);
+  };
+
+  if(!user) return <AuthScreen onLogin={handleLogin}/>;
+
+  /* ───────────────────────────────────────────────
+     COMPUTED
+  ─────────────────────────────────────────────── */
+  const getBatchStudents = (bid) => students.filter(s=>s.batchId===bid);
+
+  const paidCount   = students.filter(s=>effectiveStatus(s)==="paid").length;
+  const unpaidCount = students.length - paidCount;
+
+  /* filtered list for students page */
+  let visibleStudents = [...students];
+  if(activeBatchId)           visibleStudents = visibleStudents.filter(s=>s.batchId===activeBatchId);
+  if(feeFilter==="paid")      visibleStudents = visibleStudents.filter(s=>effectiveStatus(s)==="paid");
+  if(feeFilter==="unpaid")    visibleStudents = visibleStudents.filter(s=>effectiveStatus(s)!=="paid");
+  if(search.trim())           visibleStudents = visibleStudents.filter(s=>s.name.toLowerCase().includes(search.toLowerCase()));
+
+  const activeBatch = batches.find(b=>b.id===activeBatchId);
+
+  /* ───────────────────────────────────────────────
+     BATCH CRUD
+  ─────────────────────────────────────────────── */
+  const saveBatch = () => {
+    if(!batchForm.name.trim()) return;
+    setBatches(prev=>[...prev,{...batchForm,id:Date.now().toString()}]);
+    setBatchForm(EMPTY_BATCH); setShowBatchModal(false);
+  };
+  const deleteBatch = (id) => {
+    setBatches(prev=>prev.filter(b=>b.id!==id));
+    setStudents(prev=>prev.map(s=>s.batchId===id?{...s,batchId:""}:s));
+    if(activeBatchId===id) setActiveBatchId(null);
+  };
+
+  /* ───────────────────────────────────────────────
+     STUDENT CRUD
+  ─────────────────────────────────────────────── */
+  const openAddStudent = () => {
+    setStudentForm({...EMPTY_STUDENT, batchId:activeBatchId||""});
+    setEditingStudentId(null);
+    setShowStudentModal(true);
+  };
+  const openEditStudent = (s) => {
+    setStudentForm({...s});
+    setEditingStudentId(s.id);
+    setShowStudentModal(true);
+  };
+  const saveStudent = () => {
+    if(!studentForm.name.trim()) return;
+    const finalStatus = studentForm.paymentDate ? "paid" : "unpaid";
+    const record = {...studentForm, status:finalStatus};
+    if(editingStudentId){
+      setStudents(prev=>prev.map(s=>s.id===editingStudentId?{...record,id:editingStudentId}:s));
+    } else {
+      setStudents(prev=>[...prev,{...record,id:Date.now().toString()}]);
+    }
+    setShowStudentModal(false);
+  };
+  const deleteStudent = (id) => setStudents(prev=>prev.filter(s=>s.id!==id));
+  const toggleStatus  = (id) => {
+    setStudents(prev=>prev.map(s=>{
+      if(s.id!==id) return s;
+      const cur = effectiveStatus(s);
+      if(cur==="paid"){
+        return {...s, status:"unpaid", paymentDate:""};
+      } else {
+        return {...s, status:"paid", paymentDate:todayStr()};
+      }
+    }));
+  };
+
+  /* ───────────────────────────────────────────────
+     NAV helper
+  ─────────────────────────────────────────────── */
+  const goTo = (pg, bid=null, ff=null) => {
+    setPage(pg); setActiveBatchId(bid); setFeeFilter(ff); setSearch("");
+  };
+
+  /* ═══════════════════════════════════════════════
+     RENDER
+  ═══════════════════════════════════════════════ */
+  return(
+    <div style={{minHeight:"100vh",background:P.bg,color:P.text,fontFamily:"'Segoe UI',system-ui,sans-serif"}}>
+
+      {/* ── TOP NAV ── */}
+      <nav style={{
+        background:P.surface, borderBottom:`1px solid ${P.border}`,
+        padding:"0 24px", display:"flex", alignItems:"center",
+        justifyContent:"space-between", height:60, position:"sticky", top:0, zIndex:200,
+      }}>
+        <div style={{display:"flex",alignItems:"center",gap:12}}>
+          <div style={{
+            width:36,height:36,borderRadius:10,
+            background:`linear-gradient(135deg,${P.accent},${P.purple})`,
+            display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,
+          }}>🎓</div>
+          <div>
+            <div style={{fontWeight:800,fontSize:16,color:P.white,lineHeight:1.1}}>{user.display}</div>
+            <div style={{color:P.muted,fontSize:11}}>Coaching Centre</div>
+          </div>
+        </div>
+
+        <div style={{display:"flex",gap:4}}>
+          {[
+            {key:"dashboard",label:"📊 Dashboard"},
+            {key:"batches",  label:"📚 Batches"},
+            {key:"students", label:"👥 Students"},
+          ].map(n=>(
+            <button key={n.key}
+              onClick={()=>goTo(n.key)}
+              style={{
+                padding:"8px 16px", border:"none", borderRadius:8,
+                cursor:"pointer", fontWeight:600, fontSize:13, fontFamily:"inherit",
+                background:page===n.key?`${P.accent}22`:"transparent",
+                color:page===n.key?P.accent:P.muted,
+                transition:"all .15s",
+              }}>
+              {n.label}
+            </button>
+          ))}
+          <button onClick={handleLogout} style={{
+            padding:"8px 14px",border:`1px solid ${P.border}`,borderRadius:8,
+            background:"transparent",color:P.muted,cursor:"pointer",fontSize:13,
+            fontFamily:"inherit",marginLeft:8,
+          }}>Sign Out</button>
+        </div>
+      </nav>
+
+      <div style={{maxWidth:1140,margin:"0 auto",padding:"32px 20px"}}>
+
+        {/* ══════════════════════ DASHBOARD ══════════════════════ */}
+        {page==="dashboard"&&(
+          <div>
+            <h2 style={{margin:"0 0 6px",fontSize:26,fontWeight:900}}>Dashboard</h2>
+            <p style={{color:P.muted,margin:"0 0 28px",fontSize:14}}>Welcome back, {user.display}</p>
+
+            {/* Stat cards */}
+            <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:16,marginBottom:32}}>
+              {[
+                {label:"Total Batches",   value:batches.length,  icon:"📚",color:P.accent,  click:()=>goTo("batches")},
+                {label:"Total Students",  value:students.length, icon:"👥",color:P.purple,  click:()=>goTo("students")},
+                {label:"Fees Paid",       value:paidCount,       icon:"✅",color:P.green,   click:()=>goTo("students",null,"paid")},
+                {label:"Fees Pending",    value:unpaidCount,     icon:"⏳",color:P.red,     click:()=>goTo("students",null,"unpaid")},
+              ].map(s=>(
+                <div key={s.label} onClick={s.click}
+                  style={{
+                    ...css.card, padding:22, cursor:"pointer",
+                    borderColor:`${s.color}33`,
+                    transition:"transform .15s, box-shadow .15s",
+                  }}
+                  onMouseEnter={e=>{e.currentTarget.style.transform="translateY(-3px)";e.currentTarget.style.boxShadow=`0 12px 32px ${s.color}22`;}}
+                  onMouseLeave={e=>{e.currentTarget.style.transform="";e.currentTarget.style.boxShadow="";}}
+                >
+                  <div style={{fontSize:32,marginBottom:12}}>{s.icon}</div>
+                  <div style={{fontSize:38,fontWeight:900,color:s.color,lineHeight:1}}>{s.value}</div>
+                  <div style={{color:P.muted,fontSize:13,marginTop:6}}>{s.label}</div>
+                  <div style={{color:s.color,fontSize:11,marginTop:8,fontWeight:600}}>Click to view →</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Batch mini-cards */}
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+              <h3 style={{margin:0,fontSize:18,fontWeight:800}}>All Batches</h3>
+              <Btn onClick={()=>goTo("batches")} color={P.accent} outline style={{padding:"7px 16px",fontSize:13}}>
+                Manage Batches →
+              </Btn>
+            </div>
+            {batches.length===0?(
+              <div style={{...css.card,padding:32,textAlign:"center",color:P.muted}}>
+                No batches yet. Go to <b>Batches</b> tab to create one.
+              </div>
+            ):(
+              <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(240px,1fr))",gap:14}}>
+                {batches.map(b=>{
+                  const bs   = getBatchStudents(b.id);
+                  const bPd  = bs.filter(s=>effectiveStatus(s)==="paid").length;
+                  const bUp  = bs.length-bPd;
+                  return(
+                    <div key={b.id}
+                      onClick={()=>goTo("students",b.id)}
+                      style={{
+                        ...css.card, padding:20, cursor:"pointer",
+                        borderColor:`${P.accent}30`, transition:"transform .15s",
+                      }}
+                      onMouseEnter={e=>e.currentTarget.style.transform="translateY(-2px)"}
+                      onMouseLeave={e=>e.currentTarget.style.transform=""}
+                    >
+                      <div style={{fontWeight:800,fontSize:16,marginBottom:4}}>{b.name}</div>
+                      {b.subject&&<div style={{color:P.muted,fontSize:13}}>📖 {b.subject}</div>}
+                      {b.time&&   <div style={{color:P.muted,fontSize:13}}>🕐 {b.time}</div>}
+                      <div style={{display:"flex",gap:6,marginTop:14,flexWrap:"wrap"}}>
+                        <span style={css.pill(P.accent)}>👥 {bs.length}</span>
+                        <span style={css.pill(P.green)}>✅ {bPd} paid</span>
+                        <span style={css.pill(P.red)}>⏳ {bUp} pending</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ══════════════════════ BATCHES ══════════════════════ */}
+        {page==="batches"&&(
+          <div>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:28}}>
+              <div>
+                <h2 style={{margin:0,fontSize:26,fontWeight:900}}>📚 Batches</h2>
+                <p style={{color:P.muted,margin:"4px 0 0",fontSize:14}}>{batches.length} batch{batches.length!==1?"es":""} total</p>
+              </div>
+              <Btn onClick={()=>{setBatchForm(EMPTY_BATCH);setShowBatchModal(true);}}>+ Add Batch</Btn>
+            </div>
+
+            {batches.length===0?(
+              <div style={{...css.card,padding:64,textAlign:"center"}}>
+                <div style={{fontSize:48,marginBottom:16}}>📚</div>
+                <div style={{color:P.muted,fontSize:16}}>No batches yet. Create your first batch!</div>
+              </div>
+            ):(
+              <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(300px,1fr))",gap:18}}>
+                {batches.map(b=>{
+                  const bs  = getBatchStudents(b.id);
+                  const bPd = bs.filter(s=>effectiveStatus(s)==="paid").length;
+                  return(
+                    <div key={b.id} style={{...css.card,padding:24}}>
+                      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:14}}>
+                        <div>
+                          <div style={{fontWeight:800,fontSize:18}}>{b.name}</div>
+                          {b.subject&&<div style={{color:P.muted,fontSize:14,marginTop:2}}>📖 {b.subject}</div>}
+                          {b.time&&   <div style={{color:P.muted,fontSize:14}}>🕐 {b.time}</div>}
+                        </div>
+                        <button onClick={()=>deleteBatch(b.id)}
+                          style={{background:"none",border:"none",color:P.red,cursor:"pointer",fontSize:20,opacity:.7,padding:0,lineHeight:1}}>🗑</button>
+                      </div>
+                      <div style={{display:"flex",gap:8,marginBottom:18,flexWrap:"wrap"}}>
+                        <span style={css.pill(P.purple)}>👥 {bs.length} students</span>
+                        <span style={css.pill(P.green)}>✅ {bPd} paid</span>
+                        <span style={css.pill(P.red)}>⏳ {bs.length-bPd} pending</span>
+                      </div>
+                      <div style={{display:"flex",gap:8}}>
+                        <Btn onClick={()=>goTo("students",b.id)}
+                          color={P.accent} style={{flex:1,textAlign:"center"}}>
+                          View Students →
+                        </Btn>
+                        <Btn onClick={()=>goTo("students",b.id,"paid")}
+                          color={P.green} outline style={{padding:"10px 12px",fontSize:12}}>
+                          ✅
+                        </Btn>
+                        <Btn onClick={()=>goTo("students",b.id,"unpaid")}
+                          color={P.red} outline style={{padding:"10px 12px",fontSize:12}}>
+                          ⏳
+                        </Btn>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ══════════════════════ STUDENTS ══════════════════════ */}
+        {page==="students"&&(
+          <div>
+            {/* Page header */}
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20,flexWrap:"wrap",gap:12}}>
+              <div>
+                <h2 style={{margin:0,fontSize:26,fontWeight:900}}>
+                  {activeBatch ? `📚 ${activeBatch.name}` : "👥 All Students"}
+                  {feeFilter&&(
+                    <span style={{
+                      ...css.pill(feeFilter==="paid"?P.green:P.red),
+                      fontSize:14, marginLeft:12, verticalAlign:"middle",
+                    }}>
+                      {feeFilter==="paid"?"✅ Paid Only":"⏳ Pending Only"}
+                    </span>
+                  )}
+                </h2>
+                <p style={{color:P.muted,margin:"4px 0 0",fontSize:14}}>
+                  {visibleStudents.length} student{visibleStudents.length!==1?"s":""} shown
+                </p>
+              </div>
+              <Btn onClick={openAddStudent}>+ Add Student</Btn>
+            </div>
+
+            {/* Filter bar */}
+            <div style={{
+              ...css.card, padding:"14px 18px",
+              display:"flex",gap:10,flexWrap:"wrap",alignItems:"center",marginBottom:20,
+            }}>
+              {/* Batch pills */}
+              <button onClick={()=>{setActiveBatchId(null);setFeeFilter(null);}}
+                style={{
+                  ...css.btn(activeBatchId===null?P.accent:P.border,""),
+                  padding:"7px 14px",fontSize:13,
+                  color:activeBatchId===null?P.white:P.muted,
+                }}>All Batches</button>
+              {batches.map(b=>(
+                <button key={b.id}
+                  onClick={()=>{setActiveBatchId(activeBatchId===b.id?null:b.id);setFeeFilter(null);}}
+                  style={{
+                    ...css.btn(activeBatchId===b.id?P.accent:P.border,""),
+                    padding:"7px 14px",fontSize:13,
+                    color:activeBatchId===b.id?P.white:P.muted,
+                  }}>{b.name}</button>
+              ))}
+
+              <div style={{width:1,height:24,background:P.border,margin:"0 4px"}}/>
+
+              {/* Fee filter */}
+              <button onClick={()=>setFeeFilter(feeFilter==="paid"?null:"paid")}
+                style={{
+                  ...css.btn(feeFilter==="paid"?P.green:P.border,""),
+                  padding:"7px 14px",fontSize:13,border:`1px solid ${feeFilter==="paid"?P.green:P.border}`,
+                  color:feeFilter==="paid"?P.white:P.muted,
+                }}>✅ Paid ({(activeBatchId?getBatchStudents(activeBatchId):students).filter(s=>effectiveStatus(s)==="paid").length})</button>
+              <button onClick={()=>setFeeFilter(feeFilter==="unpaid"?null:"unpaid")}
+                style={{
+                  ...css.btn(feeFilter==="unpaid"?P.red:P.border,""),
+                  padding:"7px 14px",fontSize:13,border:`1px solid ${feeFilter==="unpaid"?P.red:P.border}`,
+                  color:feeFilter==="unpaid"?P.white:P.muted,
+                }}>⏳ Pending ({(activeBatchId?getBatchStudents(activeBatchId):students).filter(s=>effectiveStatus(s)!=="paid").length})</button>
+
+              {/* Search */}
+              <input value={search} onChange={e=>setSearch(e.target.value)}
+                placeholder="Search student…"
+                style={{...css.input,width:180,marginLeft:"auto",padding:"8px 12px"}}/>
+            </div>
+
+            {/* Student cards */}
+            {visibleStudents.length===0?(
+              <div style={{...css.card,padding:64,textAlign:"center"}}>
+                <div style={{fontSize:48,marginBottom:16}}>👤</div>
+                <div style={{color:P.muted,fontSize:16}}>No students found.</div>
+              </div>
+            ):(
+              <div style={{display:"flex",flexDirection:"column",gap:10}}>
+                {visibleStudents.map(s=>{
+                  const status  = effectiveStatus(s);
+                  const batch   = batches.find(b=>b.id===s.batchId);
+                  const d1Exp   = isExpired(s.deadline1);
+                  const d2Exp   = isExpired(s.deadline2);
+                  const expired = d1Exp||d2Exp;
+                  return(
+                    <div key={s.id} style={{
+                      ...css.card, padding:"18px 22px",
+                      display:"flex",alignItems:"center",gap:16,flexWrap:"wrap",
+                      borderColor: expired&&status==="unpaid"?`${P.red}40`:P.border,
+                    }}>
+                      {/* Avatar */}
+                      <div style={{
+                        width:44,height:44,borderRadius:14,flexShrink:0,
+                        background:`linear-gradient(135deg,${P.accent}55,${P.purple}55)`,
+                        display:"flex",alignItems:"center",justifyContent:"center",
+                        fontWeight:800,fontSize:18,color:P.white,
+                      }}>{s.name.charAt(0).toUpperCase()}</div>
+
+                      {/* Name + phone */}
+                      <div style={{minWidth:130,flex:1}}>
+                        <div style={{fontWeight:700,fontSize:15}}>{s.name}</div>
+                        <div style={{color:P.muted,fontSize:13}}>{s.phone||"—"}</div>
+                      </div>
+
+                      {/* Batch */}
+                      <div style={{minWidth:110}}>
+                        {batch?(
+                          <span style={{...css.pill(P.accent),fontSize:12}}>{batch.name}</span>
+                        ):(
+                          <span style={{color:P.muted,fontSize:13}}>No batch</span>
+                        )}
+                      </div>
+
+                      {/* Fee */}
+                      <div style={{minWidth:80,textAlign:"right"}}>
+                        <div style={{fontWeight:700,fontSize:15,color:P.yellow}}>
+                          {s.feeAmount?`₹${s.feeAmount}`:"—"}
+                        </div>
+                        <div style={{color:P.muted,fontSize:11}}>Fee amount</div>
+                      </div>
+
+                      {/* Payment date */}
+                      <div style={{minWidth:100}}>
+                        <div style={{fontSize:13,color:s.paymentDate?P.green:P.muted}}>
+                          {s.paymentDate||"Not paid"}
+                        </div>
+                        <div style={{color:P.muted,fontSize:11}}>Payment date</div>
+                      </div>
+
+                      {/* Deadlines */}
+                      <div style={{minWidth:140}}>
+                        {s.deadline1&&(
+                          <div style={{fontSize:12,color:d1Exp?P.red:P.muted}}>
+                            {d1Exp?"⚠️":"📅"} DL1: {s.deadline1}
+                          </div>
+                        )}
+                        {s.deadline2&&(
+                          <div style={{fontSize:12,color:d2Exp?P.red:P.muted}}>
+                            {d2Exp?"⚠️":"📅"} DL2: {s.deadline2}
+                          </div>
+                        )}
+                        {!s.deadline1&&!s.deadline2&&<span style={{color:P.muted,fontSize:12}}>No deadlines</span>}
+                      </div>
+
+                      {/* Status toggle */}
+                      <button onClick={()=>toggleStatus(s.id)} style={{
+                        ...css.btn(status==="paid"?P.green:P.red),
+                        padding:"7px 16px",fontSize:13,minWidth:100,
+                        boxShadow:`0 4px 12px ${status==="paid"?P.green:P.red}33`,
+                      }}>
+                        {status==="paid"?"✅ Paid":"⏳ Unpaid"}
+                      </button>
+
+                      {/* Actions */}
+                      <div style={{display:"flex",gap:6}}>
+                        <Btn onClick={()=>openEditStudent(s)} color={P.accent} outline style={{padding:"7px 12px",fontSize:13}}>✏️</Btn>
+                        <Btn onClick={()=>deleteStudent(s.id)} color={P.red} outline style={{padding:"7px 12px",fontSize:13}}>🗑</Btn>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ══════════════════════ MODAL: ADD BATCH ══════════════════════ */}
+      {showBatchModal&&(
+        <Modal title="Add New Batch" onClose={()=>setShowBatchModal(false)}>
+          <div style={{display:"flex",flexDirection:"column",gap:16}}>
+            <Input label="Batch Name" value={batchForm.name} onChange={v=>setBatchForm({...batchForm,name:v})}
+              placeholder="e.g. Morning Batch A" required/>
+            <Input label="Subject" value={batchForm.subject} onChange={v=>setBatchForm({...batchForm,subject:v})}
+              placeholder="e.g. Mathematics"/>
+            <Input label="Timings" value={batchForm.time} onChange={v=>setBatchForm({...batchForm,time:v})}
+              placeholder="e.g. 8:00 AM – 10:00 AM"/>
+            <Btn onClick={saveBatch} style={{marginTop:8}}>Create Batch</Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* ══════════════════════ MODAL: ADD/EDIT STUDENT ══════════════════════ */}
+      {showStudentModal&&(
+        <Modal title={editingStudentId?"Edit Student":"Add New Student"} onClose={()=>setShowStudentModal(false)}>
+          <div style={{display:"flex",flexDirection:"column",gap:16}}>
+            <Input label="Student Name" value={studentForm.name} onChange={v=>setStudentForm({...studentForm,name:v})}
+              placeholder="Full name" required/>
+            <Input label="Phone Number" value={studentForm.phone} onChange={v=>setStudentForm({...studentForm,phone:v})}
+              placeholder="Contact number"/>
+            <Select label="Batch" value={studentForm.batchId} onChange={v=>setStudentForm({...studentForm,batchId:v})}
+              options={batches.map(b=>({value:b.id,label:b.name}))} placeholder="— Select Batch —"/>
+            <Input label="Fee Amount (₹)" type="number" value={studentForm.feeAmount}
+              onChange={v=>setStudentForm({...studentForm,feeAmount:v})} placeholder="e.g. 5000"/>
+
+            {/* Payment date block */}
+            <div style={{
+              background:`${P.green}0d`, border:`1px solid ${P.green}33`,
+              borderRadius:12, padding:16,
+            }}>
+              <div style={{color:P.green,fontWeight:700,fontSize:13,marginBottom:10}}>💳 Payment Date</div>
+              <input type="date" value={studentForm.paymentDate}
+                onChange={e=>{
+                  const v=e.target.value;
+                  setStudentForm({...studentForm,paymentDate:v,status:v?"paid":"unpaid"});
+                }}
+                style={{...css.input}}/>
+              <div style={{color:P.muted,fontSize:12,marginTop:8}}>
+                Selecting a date automatically marks status as <b style={{color:P.green}}>Paid</b>.
+                Leave blank for <b style={{color:P.red}}>Unpaid</b>.
+              </div>
+            </div>
+
+            {/* Deadline block */}
+            <div style={{
+              background:`${P.red}0d`, border:`1px solid ${P.red}33`,
+              borderRadius:12, padding:16,
+            }}>
+              <div style={{color:P.red,fontWeight:700,fontSize:13,marginBottom:10}}>
+                ⚠️ Fee Deadlines <span style={{color:P.muted,fontWeight:400}}>(auto-unpaid after deadline passes)</span>
+              </div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+                <div>
+                  <label style={{color:P.muted,fontSize:12,display:"block",marginBottom:5}}>Deadline 1</label>
+                  <input type="date" value={studentForm.deadline1}
+                    onChange={e=>setStudentForm({...studentForm,deadline1:e.target.value})}
+                    style={{...css.input}}/>
+                </div>
+                <div>
+                  <label style={{color:P.muted,fontSize:12,display:"block",marginBottom:5}}>Deadline 2</label>
+                  <input type="date" value={studentForm.deadline2}
+                    onChange={e=>setStudentForm({...studentForm,deadline2:e.target.value})}
+                    style={{...css.input}}/>
+                </div>
+              </div>
+            </div>
+
+            {/* Status preview */}
+            <div style={{
+              background:P.surface, border:`1px solid ${P.border}`,
+              borderRadius:10, padding:"12px 16px",
+              display:"flex",justifyContent:"space-between",alignItems:"center",
+            }}>
+              <span style={{color:P.muted,fontSize:14}}>Current Status</span>
+              <span style={{
+                ...css.pill(studentForm.paymentDate?P.green:P.red),
+                fontSize:14, padding:"5px 14px",
+              }}>
+                {studentForm.paymentDate?"✅ Paid":"⏳ Unpaid"}
+              </span>
+            </div>
+
+            <Btn onClick={saveStudent} style={{marginTop:4}}>
+              {editingStudentId?"Update Student":"Add Student"}
+            </Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
